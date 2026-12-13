@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS: run yt-to-podcast every 4 hours from this laptop.
+  macOS: run yt-to-podcast once a day (06:30) from this laptop.
   1. Replace REPO_DIR with the absolute path of your checkout.
   2. cp scheduling/com.yt2pod.sync.plist ~/Library/LaunchAgents/
   3. launchctl load ~/Library/LaunchAgents/com.yt2pod.sync.plist
-  Logs: ~/Library/Logs/yt2pod.log. Missed runs (laptop asleep) run at wake-up.
+  Logs: ~/Library/Logs/yt2pod.log. If the Mac is asleep at 06:30, the run happens at wake-up.
 -->
 <plist version="1.0">
 <dict>
@@ -17,9 +17,12 @@
     <string>-lc</string>
     <string>cd "REPO_DIR" &amp;&amp; uv run yt2pod.py >> "$HOME/Library/Logs/yt2pod.log" 2>&amp;1</string>
   </array>
-  <key>StartInterval</key>
-  <integer>14400</integer>
-  <key>RunAtLoad</key>
-  <true/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>6</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
 </dict>
 </plist>

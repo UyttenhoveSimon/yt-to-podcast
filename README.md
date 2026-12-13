@@ -53,7 +53,7 @@ YouTube ──► GitHub Action (private repo) ──► your cloud ──► ph
 
 ## Usage
 
-- **Automatic:** every 4 hours, the newest videos (`lookback`) of each source are fetched.
+- **Automatic:** once a day, the newest videos (`lookback`) of each source are fetched.
   Edit the `cron` line in the workflow to change that.
 - **Single video:** *Actions → yt-to-podcast → Run workflow*, paste a URL, pick a feed
   (`inbox` by default). This works from the GitHub mobile app too.
@@ -81,10 +81,10 @@ Downloads then come from your home IP, which YouTube does not block.
 
 4. Optional schedule:
    - **macOS:** edit `REPO_DIR` in [`scheduling/com.yt2pod.sync.plist`](scheduling/com.yt2pod.sync.plist),
-     copy it to `~/Library/LaunchAgents/` and `launchctl load` it. Runs every 4 hours
-     and catches up after sleep.
+     copy it to `~/Library/LaunchAgents/` and `launchctl load` it. Runs daily at 06:30,
+     or at wake-up if the Mac was asleep.
    - **Linux:** `crontab -e` and add
-     `23 */4 * * * cd /path/to/repo && uv run yt2pod.py >> ~/yt2pod.log 2>&1`.
+     `30 6 * * * cd /path/to/repo && uv run yt2pod.py >> ~/yt2pod.log 2>&1`.
 
 GitHub and laptop runs can be mixed: they share the state on the remote, and a lock file
 (`<remote>/.yt2pod/lock.json`) keeps two runs from overlapping. A crashed run's lock
