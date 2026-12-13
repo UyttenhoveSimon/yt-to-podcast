@@ -178,7 +178,16 @@ def release_lock(remote: str) -> None:
 
 
 def ydl_opts(cookies: str | None, **extra) -> dict:
-    opts = {"quiet": True, "no_warnings": True, "noprogress": True, **extra}
+    # Pace requests like a person would: bursts of requests get an IP flagged as a bot.
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "sleep_interval_requests": 1,
+        "sleep_interval": 5,
+        "max_sleep_interval": 20,
+        **extra,
+    }
     if cookies:
         opts["cookiefile"] = cookies
     return opts
@@ -197,8 +206,9 @@ def normalize_source(url: str) -> str:
 def check_bot(err: Exception) -> None:
     if any(m in str(err) for m in BOT_MARKERS):
         raise BotBlocked(
-            "YouTube asks to confirm we're not a bot: this runner's IP is blocked. "
-            "Set the YT_COOKIES secret or use a self-hosted runner (see README)."
+            "YouTube asks to confirm we're not a bot: this IP is flagged. A home IP is "
+            "usually unblocked within hours; datacenter IPs need cookies (see README). "
+            "Progress is saved; the next run resumes."
         ) from err
 
 
