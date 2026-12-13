@@ -68,8 +68,9 @@ GitHub is optional: the same script runs on any computer, using your local rclon
 Downloads then come from your home IP, which YouTube does not block.
 
 1. Install the tools: `brew install uv ffmpeg rclone deno` (macOS) or your package manager.
-2. `rclone config` to add your storage, then set `remote: pcloud:Podcasts` in
-   `podcasts.yaml` (or export `YT2POD_REMOTE`).
+2. `rclone config` to add your storage. Copy `podcasts.yaml` to `podcasts.local.yaml`
+   (git-ignored, so your channels stay private), set `remote: pcloud:Podcasts` there and
+   list your feeds.
 3. Run it:
 
    ```sh
