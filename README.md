@@ -57,11 +57,35 @@ YouTube ──► GitHub Action (private repo) ──► your cloud ──► ph
   Edit the `cron` line in the workflow to change that.
 - **Single video:** *Actions → yt-to-podcast → Run workflow*, paste a URL, pick a feed
   (`inbox` by default). This works from the GitHub mobile app too.
-- **Local run:** `YT2POD_REMOTE=pcloud:Podcasts uv run yt2pod.py --add <url>`
-  (needs `uv`, `ffmpeg`, `rclone`, and `deno` for YouTube).
-
 Episodes beyond `max_episodes` per feed are deleted from the storage. State lives in
 `<remote>/.yt2pod/state.json`.
+
+## Run from a laptop instead (or as well)
+
+GitHub is optional: the same script runs on any computer, using your local rclone config.
+Downloads then come from your home IP, which YouTube does not block.
+
+1. Install the tools: `brew install uv ffmpeg rclone deno` (macOS) or your package manager.
+2. `rclone config` to add your storage, then set `remote: pcloud:Podcasts` in
+   `podcasts.yaml` (or export `YT2POD_REMOTE`).
+3. Run it:
+
+   ```sh
+   uv run yt2pod.py                                  # sync all sources
+   uv run yt2pod.py --add https://youtu.be/<id>      # add a video to the inbox
+   uv run yt2pod.py --add <url> --feed science       # ...or to another feed
+   ```
+
+4. Optional schedule:
+   - **macOS:** edit `REPO_DIR` in [`scheduling/com.yt2pod.sync.plist`](scheduling/com.yt2pod.sync.plist),
+     copy it to `~/Library/LaunchAgents/` and `launchctl load` it. Runs every 4 hours
+     and catches up after sleep.
+   - **Linux:** `crontab -e` and add
+     `23 */4 * * * cd /path/to/repo && uv run yt2pod.py >> ~/yt2pod.log 2>&1`.
+
+GitHub and laptop runs can be mixed: they share the state on the remote, and a lock file
+(`<remote>/.yt2pod/lock.json`) keeps two runs from overlapping. A crashed run's lock
+expires after 3 hours.
 
 ## Who can trigger it
 
@@ -77,7 +101,8 @@ YouTube sometimes refuses downloads from datacenter IPs such as GitHub's runners
 1. **Self-hosted runner** (best): register your own computer as a runner
    (*Settings → Actions → Runners*) and set `YT2POD_RUNNER=self-hosted`. It needs `ffmpeg`,
    `rclone`, `uv` and `deno`. Downloads then come from your home IP.
-2. **Cookies:** export YouTube cookies in Netscape format and store them in the secret
+2. **No GitHub at all:** run it from your laptop (see above).
+3. **Cookies:** export YouTube cookies in Netscape format and store them in the secret
    `YT_COOKIES`. Use a throwaway Google account, never your main one.
 
 ## Disclaimer
