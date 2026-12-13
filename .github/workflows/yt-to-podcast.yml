@@ -1,0 +1,79 @@
+name: yt-to-podcast
+
+on:
+  schedule:
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "YouTube video URL(s) to add, space separated (empty = just sync sources)"
+        required: false
+      feed:
+        description: "Feed id from podcasts.yaml"
+        required: false
+        default: inbox
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yt-to-podcast
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Opt-in per repository, and only the repository owner may trigger it manually.
+    if: vars.YT2POD_ENABLED == 'true' && (github.event_name == 'schedule' || github.actor == github.repository_owner)
+    runs-on: ${{ vars.YT2POD_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    steps:
+      - name: Refuse to run in a public repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PUBLIC: ${{ vars.YT2POD_ALLOW_PUBLIC }}
+        run: |
+          private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)
+          if [ "$private" != "true" ] && [ "$ALLOW_PUBLIC" != "true" ]; then
+            echo "::error::This repository is public: its logs would reveal what you download. Make it private (or set YT2POD_ALLOW_PUBLIC=true)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      # yt-dlp needs a JavaScript runtime for YouTube.
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+
+      - name: Install ffmpeg and rclone
+        run: |
+          missing=""
+          command -v ffmpeg >/dev/null || missing="$missing ffmpeg"
+          command -v rclone >/dev/null || missing="$missing rclone"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $missing
+          fi
+
+      - name: Write credentials
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          umask 077
+          printf '%s\n' "$RCLONE_CONF" > "$RUNNER_TEMP/rclone.conf"
+          echo "RCLONE_CONFIG=$RUNNER_TEMP/rclone.conf" >> "$GITHUB_ENV"
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/cookies.txt"
+            echo "YT2POD_COOKIES=$RUNNER_TEMP/cookies.txt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sync
+        env:
+          YT2POD_REMOTE: ${{ vars.YT2POD_REMOTE }}
+          ADD_URL: ${{ inputs.url }}
+          ADD_FEED: ${{ inputs.feed || 'inbox' }}
+        run: uv run yt2pod.py --config podcasts.yaml --add "$ADD_URL" --feed "$ADD_FEED"
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rclone.conf" "$RUNNER_TEMP/cookies.txt"
