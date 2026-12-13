@@ -1,6 +1,10 @@
 # Each feed becomes one folder on your remote = one podcast in AntennaPod.
 # The folder is named after `title`; renaming it starts a new folder.
 
+# Where episodes go (any rclone remote). GitHub uses the YT2POD_REMOTE variable instead,
+# a laptop can rely on this line. Overridden by YT2POD_REMOTE and --remote.
+# remote: pcloud:Podcasts
+
 defaults:
   max_episodes: 10   # older episodes are deleted from the remote
   lookback: 3        # newest videos checked per source on each run
