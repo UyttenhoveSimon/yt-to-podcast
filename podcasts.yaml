@@ -1,3 +1,5 @@
+# Example config. On a laptop, copy it to podcasts.local.yaml (git-ignored, used first)
+# so your channel list never lands in git. In a private GitHub copy, edit this file.
 # Each feed becomes one folder on your remote = one podcast in AntennaPod.
 # The folder is named after `title`; renaming it starts a new folder.
 

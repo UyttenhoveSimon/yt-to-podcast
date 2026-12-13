@@ -162,3 +162,4 @@ cython_debug/
 # yt-to-podcast
 cookies.txt
 rclone.conf
+podcasts.local.yaml

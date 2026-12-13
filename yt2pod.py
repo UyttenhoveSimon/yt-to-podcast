@@ -401,7 +401,17 @@ def video_id_from(url: str) -> str:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default="podcasts.yaml", type=Path)
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=os.environ.get("YT2POD_CONFIG")
+        or (
+            "podcasts.local.yaml"
+            if Path("podcasts.local.yaml").exists()
+            else "podcasts.yaml"
+        ),
+        help="default: YT2POD_CONFIG, then podcasts.local.yaml, then podcasts.yaml",
+    )
     p.add_argument(
         "--remote",
         default=os.environ.get("YT2POD_REMOTE"),
