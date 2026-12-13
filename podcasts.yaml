@@ -6,9 +6,11 @@
 # remote: pcloud:Podcasts
 
 defaults:
-  max_episodes: 10   # older episodes are deleted from the remote
+  codec: opus        # opus = smallest; aac = .m4a for old players
+  bitrate: 24k       # mono. Opus: 24k ~ 11 MB/hour, fine for speech; use 48k for music
+  max_size: 1GB      # per feed: oldest episodes are deleted beyond this
+  # max_episodes: 50 # optional cap on the number of episodes per feed
   lookback: 3        # newest videos checked per source on each run
-  bitrate: 64k       # mono AAC, ~29 MB per hour
   min_duration: 120  # seconds; skips trailers and teasers (manual adds ignore it)
 
 feeds:
