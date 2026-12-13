@@ -22,7 +22,7 @@ import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -33,7 +33,18 @@ STATE_PATH = ".yt2pod/state.json"
 LOCK_PATH = ".yt2pod/lock.json"
 LOCK_TTL = 3 * 3600  # a lock older than this is considered stale
 MAX_ATTEMPTS = 3
-DEFAULTS = {"max_episodes": 10, "lookback": 3, "bitrate": "64k", "min_duration": 120}
+DEFAULTS = {
+    "codec": "opus",  # opus (smallest) or aac (.m4a, widest compatibility)
+    "bitrate": "24k",  # mono; 24k opus is clear for speech, ~11 MB per hour
+    "max_size": "1GB",  # per feed; oldest episodes are deleted beyond it
+    "max_episodes": None,  # per feed; None = only max_size applies
+    "lookback": 3,
+    "min_duration": 120,
+}
+CODECS = {  # codec -> (extension, ffmpeg audio args)
+    "opus": (".opus", ["-c:a", "libopus", "-vbr", "on"]),
+    "aac": (".m4a", ["-c:a", "aac", "-movflags", "+faststart"]),
+}
 BOT_MARKERS = (
     "confirm you're not a bot",
     "confirm you’re not a bot",
@@ -50,10 +61,17 @@ class Feed:
     id: str
     title: str
     sources: list[str] = field(default_factory=list)
-    max_episodes: int = DEFAULTS["max_episodes"]
-    lookback: int = DEFAULTS["lookback"]
+    codec: str = DEFAULTS["codec"]
     bitrate: str = DEFAULTS["bitrate"]
+    max_size: str | int | None = DEFAULTS["max_size"]
+    max_episodes: int | None = DEFAULTS["max_episodes"]
+    lookback: int = DEFAULTS["lookback"]
     min_duration: int = DEFAULTS["min_duration"]
+
+    def __post_init__(self) -> None:
+        if self.codec not in CODECS:
+            sys.exit(f"{self.id}: codec must be one of {', '.join(CODECS)}")
+        self.max_bytes = parse_size(self.max_size)
 
     @property
     def folder(self) -> str:
@@ -62,6 +80,16 @@ class Feed:
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def parse_size(value: str | int | None) -> int | None:
+    """'1GB', '500 MB', 2e9 -> bytes (decimal units, like phones and clouds display)."""
+    if value is None or isinstance(value, int | float):
+        return value and int(value)
+    m = re.fullmatch(r"\s*([\d.]+)\s*([KMGT]?)B?\s*", str(value), re.IGNORECASE)
+    if not m:
+        sys.exit(f"Invalid size: {value!r} (use e.g. 500MB, 1GB)")
+    return int(float(m[1]) * 1000 ** " KMGT".index(m[2].upper() or " "))
 
 
 def safe_name(text: str, limit: int = 120) -> str:
@@ -174,7 +202,10 @@ def check_bot(err: Exception) -> None:
         ) from err
 
 
-def list_source(url: str, lookback: int, cookies: str | None) -> list[str]:
+def list_source(
+    url: str, lookback: int, cookies: str | None
+) -> tuple[list[str], str | None]:
+    """Newest video ids of a channel/playlist, plus the channel avatar URL if any."""
     opts = ydl_opts(cookies, extract_flat="in_playlist", playlistend=lookback)
     try:
         with YoutubeDL(opts) as ydl:
@@ -182,11 +213,13 @@ def list_source(url: str, lookback: int, cookies: str | None) -> list[str]:
     except DownloadError as e:
         check_bot(e)
         log(f"  ! cannot list {url}: {e}")
-        return []
+        return [], None
+    thumbs = {t.get("id"): t.get("url") for t in info.get("thumbnails") or []}
+    avatar = thumbs.get("avatar_uncropped")
     entries = info.get("entries")
     if entries is None:
-        return [info["id"]]
-    return [e["id"] for e in entries if e and e.get("id")][:lookback]
+        return [info["id"]], None
+    return [e["id"] for e in entries if e and e.get("id")][:lookback], avatar
 
 
 def fetch(
@@ -196,7 +229,12 @@ def fetch(
     url = f"https://www.youtube.com/watch?v={video_id}"
     work = tmp / video_id
     work.mkdir(exist_ok=True)
-    opts = ydl_opts(cookies, format="bestaudio/best", outtmpl=str(work / "src.%(ext)s"))
+    opts = ydl_opts(
+        cookies,
+        format="bestaudio/best",
+        format_sort=["abr~64"],  # don't fetch 160k audio to re-encode it at 24k
+        outtmpl=str(work / "src.%(ext)s"),
+    )
     try:
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -224,13 +262,14 @@ def fetch(
         published = datetime.now(UTC)
     title = info.get("title") or video_id
     channel = info.get("channel") or info.get("uploader") or ""
-    name = safe_name(f"{published:%Y-%m-%d} {title} [{video_id}]", 150) + ".m4a"
+    ext, codec_args = CODECS[feed.codec]
+    name = safe_name(f"{published:%Y-%m-%d} {title} [{video_id}]", 150) + ext
     out = work / name
 
     desc = (info.get("description") or "").strip()
     comment = f"{url}\n\n{desc}"[:4000]
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src)]
-    if cover:
+    if cover and feed.codec == "aac":  # ffmpeg can't embed covers in .opus
         cmd += [
             "-i",
             str(cover),
@@ -245,7 +284,8 @@ def fetch(
         ]
     else:
         cmd += ["-map", "0:a:0"]
-    cmd += ["-c:a", "aac", "-b:a", feed.bitrate, "-ac", "1", "-movflags", "+faststart"]
+    cmd += ["-vn"] if feed.codec == "opus" else []
+    cmd += [*codec_args, "-b:a", feed.bitrate, "-ac", "1"]
     for k, v in {
         "title": title,
         "artist": channel,
@@ -265,6 +305,7 @@ def fetch(
         "channel": channel,
         "published": published.isoformat(),
         "duration": info.get("duration"),
+        "size": out.stat().st_size,
         "cover": str(cover) if cover else None,
     }
     return out, meta
@@ -286,8 +327,18 @@ def sync_feed(
     )
     known = {e["id"] for e in fstate["episodes"]} | set(fstate["skipped"])
     candidates: list[tuple[str, bool]] = [(v, True) for v in manual_ids]
+    dest = join(remote, feed.folder)
     for src in feed.sources:
-        candidates += [(v, False) for v in list_source(src, feed.lookback, cookies)]
+        ids, avatar = list_source(src, feed.lookback, cookies)
+        candidates += [(v, False) for v in ids]
+        if avatar and not fstate.get("has_cover"):
+            cover = tmp / f"{feed.id}-avatar.jpg"
+            try:
+                urllib.request.urlretrieve(avatar, cover)
+                rclone("copyto", str(cover), join(dest, "folder.jpg"))
+                fstate["has_cover"] = True
+            except OSError:
+                pass
 
     added = 0
     seen = set()
@@ -308,7 +359,6 @@ def sync_feed(
                 fstate["failed"][vid] = fstate["failed"].get(vid, 0) + 1
             continue
         path, meta = result
-        dest = join(remote, feed.folder)
         rclone("copyto", str(path), join(dest, meta["file"]))
         cover = meta.pop("cover")
         if cover and not fstate.get("has_cover"):
@@ -321,13 +371,21 @@ def sync_feed(
         log(f"    ok: {meta['title']}")
         added += 1
 
-    # Retention: keep the newest max_episodes.
+    # Retention: keep the newest episodes within max_episodes and max_size.
     episodes = sorted(fstate["episodes"], key=lambda e: e["published"], reverse=True)
-    for old in episodes[feed.max_episodes :]:
-        log(f"  - {old['title']}")
-        rclone("deletefile", join(remote, feed.folder, old["file"]), check=False)
-        fstate["skipped"].append(old["id"])  # never re-download a retired episode
-    fstate["episodes"] = episodes[: feed.max_episodes]
+    keep, total = [], 0
+    for ep in episodes:
+        total += ep.get("size", 0)
+        over_count = feed.max_episodes is not None and len(keep) >= feed.max_episodes
+        over_size = feed.max_bytes is not None and total > feed.max_bytes and keep
+        if over_count or over_size:
+            log(f"  - {ep['title']}")
+            rclone("deletefile", join(dest, ep["file"]), check=False)
+            fstate["skipped"].append(ep["id"])  # never re-download a retired episode
+        else:
+            keep.append(ep)
+    fstate["episodes"] = keep
+    log(f"  {len(keep)} episode(s), {sum(e.get('size', 0) for e in keep) / 1e6:.0f} MB")
     fstate["skipped"] = fstate["skipped"][-500:]
     return added
 
