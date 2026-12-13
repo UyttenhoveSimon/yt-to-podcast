@@ -2,8 +2,8 @@
 
 Turn YouTube channels, playlists and single videos into private podcasts.
 
-A scheduled GitHub Action downloads the audio, tags it (title, channel, date, cover) and
-uploads it as `.m4a` to **your own cloud storage**: pCloud, Dropbox, Google Drive, OneDrive,
+A scheduled GitHub Action (or your laptop) downloads the audio, compresses it (Opus mono,
+24 kbps by default: about 11 MB per hour), tags it and uploads it to **your own cloud storage**: pCloud, Dropbox, Google Drive, OneDrive,
 S3, or any of the [70+ rclone backends](https://rclone.org/overview/). Nothing is published:
 what you download stays between your private repo and your storage.
 
@@ -57,7 +57,9 @@ YouTube ──► GitHub Action (private repo) ──► your cloud ──► ph
   Edit the `cron` line in the workflow to change that.
 - **Single video:** *Actions → yt-to-podcast → Run workflow*, paste a URL, pick a feed
   (`inbox` by default). This works from the GitHub mobile app too.
-Episodes beyond `max_episodes` per feed are deleted from the storage. State lives in
+Each feed is capped by `max_size` (1 GB by default) and optionally `max_episodes`: the oldest
+episodes are deleted from the storage. Codec, bitrate and limits can be set globally or per
+feed in `podcasts.yaml` (`codec: aac` gives `.m4a` files for players without Opus support). State lives in
 `<remote>/.yt2pod/state.json`.
 
 ## Run from a laptop instead (or as well)
