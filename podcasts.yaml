@@ -1,0 +1,28 @@
+# Each feed becomes one folder on your remote = one podcast in AntennaPod.
+# The folder is named after `title`; renaming it starts a new folder.
+
+defaults:
+  max_episodes: 10   # older episodes are deleted from the remote
+  lookback: 3        # newest videos checked per source on each run
+  bitrate: 64k       # mono AAC, ~29 MB per hour
+  min_duration: 120  # seconds; skips trailers and teasers (manual adds ignore it)
+
+feeds:
+  # Target of manual adds (workflow "Run workflow" button with a URL).
+  inbox:
+    title: YouTube Inbox
+
+  # One podcast per channel...
+  # veritasium:
+  #   title: Veritasium
+  #   sources:
+  #     - https://www.youtube.com/@veritasium
+
+  # ...or several channels/playlists merged into one podcast.
+  # science:
+  #   title: Science mix
+  #   max_episodes: 20
+  #   sources:
+  #     - https://www.youtube.com/@veritasium
+  #     - https://www.youtube.com/@kurzgesagt
+  #     - https://www.youtube.com/playlist?list=PLxxxxxxxx

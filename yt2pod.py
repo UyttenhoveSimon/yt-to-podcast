@@ -1,0 +1,311 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["yt-dlp[default]", "pyyaml"]
+# ///
+"""Turn YouTube channels, playlists and videos into podcast folders on any rclone remote.
+
+Each feed in the config becomes one folder of tagged .m4a files. Sync that folder to a
+phone (e.g. with FolderSync) and add it to AntennaPod with "Add local folder".
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
+
+STATE_PATH = ".yt2pod/state.json"
+MAX_ATTEMPTS = 3
+DEFAULTS = {"max_episodes": 10, "lookback": 3, "bitrate": "64k", "min_duration": 120}
+BOT_MARKERS = ("confirm you're not a bot", "confirm you’re not a bot", "Sign in to confirm")
+
+
+class BotBlocked(RuntimeError):
+    """YouTube refuses this IP; retrying other videos is pointless."""
+
+
+@dataclass
+class Feed:
+    id: str
+    title: str
+    sources: list[str] = field(default_factory=list)
+    max_episodes: int = DEFAULTS["max_episodes"]
+    lookback: int = DEFAULTS["lookback"]
+    bitrate: str = DEFAULTS["bitrate"]
+    min_duration: int = DEFAULTS["min_duration"]
+
+    @property
+    def folder(self) -> str:
+        return safe_name(self.title)
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def safe_name(text: str, limit: int = 120) -> str:
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    return text[:limit].rstrip(" .") or "untitled"
+
+
+def load_feeds(path: Path) -> dict[str, Feed]:
+    cfg = yaml.safe_load(path.read_text()) or {}
+    defaults = {**DEFAULTS, **(cfg.get("defaults") or {})}
+    feeds = {}
+    for fid, spec in (cfg.get("feeds") or {}).items():
+        spec = spec or {}
+        feeds[fid] = Feed(
+            id=fid,
+            title=spec.get("title", fid),
+            sources=list(spec.get("sources") or []),
+            **{k: spec.get(k, defaults[k]) for k in DEFAULTS},
+        )
+    if not feeds:
+        sys.exit(f"No feeds defined in {path}")
+    return feeds
+
+
+# --- rclone -------------------------------------------------------------------------
+
+
+def rclone(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["rclone", *args], check=check, capture_output=True, text=True)
+
+
+def join(remote: str, *parts: str) -> str:
+    return "/".join([remote.rstrip("/"), *parts])
+
+
+def load_state(remote: str, tmp: Path) -> dict:
+    local = tmp / "state.json"
+    if rclone("copyto", join(remote, STATE_PATH), str(local), check=False).returncode == 0:
+        return json.loads(local.read_text())
+    return {"feeds": {}}
+
+
+def save_state(remote: str, tmp: Path, state: dict) -> None:
+    local = tmp / "state.json"
+    local.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+    rclone("copyto", str(local), join(remote, STATE_PATH))
+
+
+# --- YouTube ------------------------------------------------------------------------
+
+
+def ydl_opts(cookies: str | None, **extra) -> dict:
+    opts = {"quiet": True, "no_warnings": True, "noprogress": True, **extra}
+    if cookies:
+        opts["cookiefile"] = cookies
+    return opts
+
+
+def normalize_source(url: str) -> str:
+    """A bare channel URL lists tabs; point it at the uploads (no Shorts, no lives)."""
+    if re.fullmatch(r"https?://(www\.)?youtube\.com/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/?", url):
+        return url.rstrip("/") + "/videos"
+    return url
+
+
+def check_bot(err: Exception) -> None:
+    if any(m in str(err) for m in BOT_MARKERS):
+        raise BotBlocked(
+            "YouTube asks to confirm we're not a bot: this runner's IP is blocked. "
+            "Set the YT_COOKIES secret or use a self-hosted runner (see README)."
+        ) from err
+
+
+def list_source(url: str, lookback: int, cookies: str | None) -> list[str]:
+    opts = ydl_opts(cookies, extract_flat="in_playlist", playlistend=lookback)
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(normalize_source(url), download=False)
+    except DownloadError as e:
+        check_bot(e)
+        log(f"  ! cannot list {url}: {e}")
+        return []
+    entries = info.get("entries")
+    if entries is None:
+        return [info["id"]]
+    return [e["id"] for e in entries if e and e.get("id")][:lookback]
+
+
+def fetch(video_id: str, feed: Feed, tmp: Path, cookies: str | None, manual: bool) -> tuple[Path, dict] | str:
+    """Download and tag one episode. Returns (file, metadata) or a skip reason."""
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    work = tmp / video_id
+    work.mkdir(exist_ok=True)
+    opts = ydl_opts(cookies, format="bestaudio/best", outtmpl=str(work / "src.%(ext)s"))
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                return "retry:live"
+            if not manual and (info.get("duration") or 0) < feed.min_duration:
+                return "skip:too short"
+            info = ydl.process_ie_result(info, download=True)
+    except DownloadError as e:
+        check_bot(e)
+        return f"error:{e}"
+
+    src = next(work.glob("src.*"))
+    cover = work / "cover.jpg"
+    try:
+        urllib.request.urlretrieve(f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg", cover)
+    except OSError:
+        cover = None
+
+    ts = info.get("timestamp") or info.get("release_timestamp")
+    published = datetime.fromtimestamp(ts, timezone.utc) if ts else datetime.now(timezone.utc)
+    if manual:  # show up as newest in the app
+        published = datetime.now(timezone.utc)
+    title = info.get("title") or video_id
+    channel = info.get("channel") or info.get("uploader") or ""
+    name = safe_name(f"{published:%Y-%m-%d} {title} [{video_id}]", 150) + ".m4a"
+    out = work / name
+
+    desc = (info.get("description") or "").strip()
+    comment = f"{url}\n\n{desc}"[:4000]
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src)]
+    if cover:
+        cmd += ["-i", str(cover), "-map", "0:a:0", "-map", "1:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+    else:
+        cmd += ["-map", "0:a:0"]
+    cmd += ["-c:a", "aac", "-b:a", feed.bitrate, "-ac", "1", "-movflags", "+faststart"]
+    for k, v in {
+        "title": title,
+        "artist": channel,
+        "album_artist": channel,
+        "album": feed.title,
+        "date": published.strftime("%Y-%m-%d"),
+        "comment": comment,
+        "description": comment,
+    }.items():
+        cmd += ["-metadata", f"{k}={v}"]
+    subprocess.run([*cmd, str(out)], check=True)
+    os.utime(out, (published.timestamp(), published.timestamp()))
+    meta = {
+        "id": video_id,
+        "file": name,
+        "title": title,
+        "channel": channel,
+        "published": published.isoformat(),
+        "duration": info.get("duration"),
+        "cover": str(cover) if cover else None,
+    }
+    return out, meta
+
+
+# --- main loop ----------------------------------------------------------------------
+
+
+def sync_feed(feed: Feed, remote: str, state: dict, tmp: Path, cookies: str | None, manual_ids: list[str]) -> int:
+    fstate = state["feeds"].setdefault(feed.id, {"episodes": [], "skipped": [], "failed": {}})
+    known = {e["id"] for e in fstate["episodes"]} | set(fstate["skipped"])
+    candidates: list[tuple[str, bool]] = [(v, True) for v in manual_ids]
+    for src in feed.sources:
+        candidates += [(v, False) for v in list_source(src, feed.lookback, cookies)]
+
+    added = 0
+    seen = set()
+    for vid, manual in candidates:
+        if vid in known or vid in seen:
+            continue
+        seen.add(vid)
+        if not manual and fstate["failed"].get(vid, 0) >= MAX_ATTEMPTS:
+            continue
+        log(f"  + {vid}")
+        result = fetch(vid, feed, tmp, cookies, manual)
+        if isinstance(result, str):
+            kind, _, why = result.partition(":")
+            log(f"    {kind}: {why[:300]}")
+            if kind == "skip":
+                fstate["skipped"].append(vid)
+            elif kind == "error":
+                fstate["failed"][vid] = fstate["failed"].get(vid, 0) + 1
+            continue
+        path, meta = result
+        dest = join(remote, feed.folder)
+        rclone("copyto", str(path), join(dest, meta["file"]))
+        cover = meta.pop("cover")
+        if cover and not fstate.get("has_cover"):
+            rclone("copyto", cover, join(dest, "folder.jpg"))
+            fstate["has_cover"] = True
+        fstate["episodes"].append(meta)
+        fstate["failed"].pop(vid, None)
+        save_state(remote, tmp, state)
+        shutil.rmtree(path.parent, ignore_errors=True)
+        log(f"    ok: {meta['title']}")
+        added += 1
+
+    # Retention: keep the newest max_episodes.
+    episodes = sorted(fstate["episodes"], key=lambda e: e["published"], reverse=True)
+    for old in episodes[feed.max_episodes :]:
+        log(f"  - {old['title']}")
+        rclone("deletefile", join(remote, feed.folder, old["file"]), check=False)
+        fstate["skipped"].append(old["id"])  # never re-download a retired episode
+    fstate["episodes"] = episodes[: feed.max_episodes]
+    fstate["skipped"] = fstate["skipped"][-500:]
+    return added
+
+
+def video_id_from(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/)([\w-]{11})", url)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[\w-]{11}", url):
+        return url
+    sys.exit(f"Not a YouTube video URL: {url}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", default="podcasts.yaml", type=Path)
+    p.add_argument("--remote", default=os.environ.get("YT2POD_REMOTE"), help="rclone destination, e.g. pcloud:Podcasts")
+    p.add_argument("--add", default="", help="YouTube video URL(s) to add, space separated")
+    p.add_argument("--feed", default="inbox", help="feed id for --add")
+    p.add_argument("--cookies", default=os.environ.get("YT2POD_COOKIES"))
+    args = p.parse_args()
+    if not args.remote:
+        sys.exit("Set --remote or YT2POD_REMOTE")
+    for tool in ("rclone", "ffmpeg"):
+        if not shutil.which(tool):
+            sys.exit(f"{tool} not found")
+
+    feeds = load_feeds(args.config)
+    manual = [video_id_from(u) for u in args.add.split()]
+    if manual and args.feed not in feeds:
+        sys.exit(f"Unknown feed '{args.feed}'. Known: {', '.join(feeds)}")
+
+    start = time.time()
+    with tempfile.TemporaryDirectory(prefix="yt2pod-") as t:
+        tmp = Path(t)
+        state = load_state(args.remote, tmp)
+        total = 0
+        try:
+            for feed in feeds.values():
+                log(f"[{feed.id}] {feed.title}")
+                total += sync_feed(feed, args.remote, state, tmp, args.cookies, manual if feed.id == args.feed else [])
+        except BotBlocked as e:
+            save_state(args.remote, tmp, state)
+            sys.exit(f"ERROR: {e}")
+        save_state(args.remote, tmp, state)
+    log(f"done: {total} new episode(s) in {time.time() - start:.0f}s")
+
+
+if __name__ == "__main__":
+    main()
