@@ -40,6 +40,9 @@ DEFAULTS = {
     "max_episodes": None,  # per feed; None = only max_size applies
     "lookback": 3,
     "min_duration": 120,
+    # "original" keeps the uploader's own voice; a code like "fr" picks YouTube's dubbed
+    # track in that language when there is one (falling back to the original).
+    "audio_language": "original",
 }
 CODECS = {  # codec -> (extension, ffmpeg audio args)
     "opus": (".opus", ["-c:a", "libopus", "-vbr", "on"]),
@@ -67,6 +70,7 @@ class Feed:
     max_episodes: int | None = DEFAULTS["max_episodes"]
     lookback: int = DEFAULTS["lookback"]
     min_duration: int = DEFAULTS["min_duration"]
+    audio_language: str = DEFAULTS["audio_language"]
 
     def __post_init__(self) -> None:
         if self.codec not in CODECS:
@@ -232,8 +236,19 @@ def list_source(
     return [e["id"] for e in entries if e and e.get("id")][:lookback], avatar
 
 
+def audio_format(language: str) -> str:
+    if language == "original":
+        return "bestaudio/best"
+    return f"bestaudio[language^={language}]/bestaudio/best"
+
+
 def fetch(
-    video_id: str, feed: Feed, tmp: Path, cookies: str | None, manual: bool
+    video_id: str,
+    feed: Feed,
+    tmp: Path,
+    cookies: str | None,
+    manual: bool,
+    published: datetime | None = None,
 ) -> tuple[Path, dict] | str:
     """Download and tag one episode. Returns (file, metadata) or a skip reason."""
     url = f"https://www.youtube.com/watch?v={video_id}"
@@ -241,8 +256,10 @@ def fetch(
     work.mkdir(exist_ok=True)
     opts = ydl_opts(
         cookies,
-        format="bestaudio/best",
-        format_sort=["abr~64"],  # don't fetch 160k audio to re-encode it at 24k
+        format=audio_format(feed.audio_language),
+        # "lang" first: the original track ranks above auto-dubbed ones. Then the
+        # bitrate closest to 64k: no point fetching 160k audio to re-encode it at 24k.
+        format_sort=["lang", "abr~64"],
         outtmpl=str(work / "src.%(ext)s"),
     )
     try:
@@ -267,9 +284,10 @@ def fetch(
         cover = None
 
     ts = info.get("timestamp") or info.get("release_timestamp")
-    published = datetime.fromtimestamp(ts, UTC) if ts else datetime.now(UTC)
-    if manual:  # show up as newest in the app
-        published = datetime.now(UTC)
+    if published is None:
+        published = datetime.fromtimestamp(ts, UTC) if ts else datetime.now(UTC)
+        if manual:  # show up as newest in the app
+            published = datetime.now(UTC)
     title = info.get("title") or video_id
     channel = info.get("channel") or info.get("uploader") or ""
     ext, codec_args = CODECS[feed.codec]
@@ -301,6 +319,7 @@ def fetch(
         "artist": channel,
         "album_artist": channel,
         "album": feed.title,
+        "language": info.get("language") or "",
         "date": published.strftime("%Y-%m-%d"),
         "comment": comment,
         "description": comment,
@@ -315,6 +334,7 @@ def fetch(
         "channel": channel,
         "published": published.isoformat(),
         "duration": info.get("duration"),
+        "language": info.get("language"),
         "size": out.stat().st_size,
         "cover": str(cover) if cover else None,
     }
@@ -331,6 +351,7 @@ def sync_feed(
     tmp: Path,
     cookies: str | None,
     manual_ids: list[str],
+    redownload: set[str] | None = None,
 ) -> int:
     fstate = state["feeds"].setdefault(
         feed.id, {"episodes": [], "skipped": [], "failed": {}}
@@ -349,6 +370,26 @@ def sync_feed(
                 fstate["has_cover"] = True
             except OSError:
                 pass
+
+    # Re-fetch existing episodes in place (e.g. after changing codec or language).
+    for ep in fstate["episodes"]:
+        if redownload is None or not ({"all", ep["id"]} & redownload):
+            continue
+        log(f"  ~ {ep['title']}")
+        old = datetime.fromisoformat(ep["published"])
+        result = fetch(ep["id"], feed, tmp, cookies, True, published=old)
+        if isinstance(result, str):
+            log(f"    {result[:300]}")
+            continue
+        path, meta = result
+        meta.pop("cover")
+        rclone("copyto", str(path), join(dest, meta["file"]))
+        if meta["file"] != ep["file"]:
+            rclone("deletefile", join(dest, ep["file"]), check=False)
+        ep.update(meta)
+        save_state(remote, tmp, state)
+        shutil.rmtree(path.parent, ignore_errors=True)
+        log(f"    ok ({meta.get('language')})")
 
     added = 0
     seen = set()
@@ -431,6 +472,11 @@ def main() -> None:
         "--add", default="", help="YouTube video URL(s) to add, space separated"
     )
     p.add_argument("--feed", default="inbox", help="feed id for --add")
+    p.add_argument(
+        "--redownload",
+        default="",
+        help="re-fetch existing episodes in place: video ids/URLs, space separated, or 'all'",
+    )
     p.add_argument("--cookies", default=os.environ.get("YT2POD_COOKIES"))
     args = p.parse_args()
     feeds, cfg_remote = load_config(args.config)
@@ -446,6 +492,9 @@ def main() -> None:
         log("warning: deno not found; yt-dlp needs a JavaScript runtime for YouTube")
 
     manual = [video_id_from(u) for u in args.add.split()]
+    redownload = {
+        u if u == "all" else video_id_from(u) for u in args.redownload.split()
+    } or None
     if manual and args.feed not in feeds:
         sys.exit(f"Unknown feed '{args.feed}'. Known: {', '.join(feeds)}")
 
@@ -467,6 +516,7 @@ def main() -> None:
                         tmp,
                         args.cookies,
                         manual if feed.id == args.feed else [],
+                        redownload,
                     )
             finally:
                 save_state(remote, tmp, state)
