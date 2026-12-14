@@ -59,7 +59,12 @@ YouTube ──► GitHub Action (private repo) ──► your cloud ──► ph
   (`inbox` by default). This works from the GitHub mobile app too.
 Each feed is capped by `max_size` (1 GB by default) and optionally `max_episodes`: the oldest
 episodes are deleted from the storage. Codec, bitrate and limits can be set globally or per
-feed in `podcasts.yaml` (`codec: aac` gives `.m4a` files for players without Opus support). State lives in
+feed in `podcasts.yaml` (`codec: aac` gives `.m4a` files for players without Opus support).
+Audio is the uploader's original voice by default, never YouTube's auto-dubbing; set
+`audio_language: fr` (any language code) to prefer a dubbed track in that language.
+
+To re-fetch episodes already downloaded (after changing codec or language), keeping their
+dates: `uv run yt2pod.py --redownload all` or `--redownload <video ids>`. State lives in
 `<remote>/.yt2pod/state.json`.
 
 ## Run from a laptop instead (or as well)

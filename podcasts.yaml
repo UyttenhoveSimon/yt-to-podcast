@@ -14,6 +14,7 @@ defaults:
   # max_episodes: 50 # optional cap on the number of episodes per feed
   lookback: 3        # newest videos checked per source on each run
   min_duration: 120  # seconds; skips trailers and teasers (manual adds ignore it)
+  audio_language: original  # or e.g. fr / en to prefer YouTube's dubbed track
 
 feeds:
   # Target of manual adds (workflow "Run workflow" button with a URL).
