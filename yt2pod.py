@@ -11,6 +11,7 @@ phone (e.g. with FolderSync) and add it to AntennaPod with "Add local folder".
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -33,6 +34,7 @@ STATE_PATH = ".yt2pod/state.json"
 LOCK_PATH = ".yt2pod/lock.json"
 LOCK_TTL = 3 * 3600  # a lock older than this is considered stale
 MAX_ATTEMPTS = 3
+LOAD_ATTEMPTS = 15  # minutes to wait for a remote that is not ready
 DEFAULTS = {
     "codec": "opus",  # opus (smallest) or aac (.m4a, widest compatibility)
     "bitrate": "24k",  # mono; 24k opus is clear for speech, ~11 MB per hour
@@ -132,20 +134,88 @@ def join(remote: str, *parts: str) -> str:
     return "/".join([remote.rstrip("/"), *parts])
 
 
-def load_state(remote: str, tmp: Path) -> dict:
+def cache_path(remote: str) -> Path:
+    """Local copy of the state: tells "remote not ready" apart from "first run"."""
+    digest = hashlib.sha1(remote.encode()).hexdigest()[:12]
+    return Path.home() / ".cache" / "yt2pod" / f"state-{digest}.json"
+
+
+def list_remote(remote: str) -> dict[str, int] | None:
+    """Path -> size of files two levels deep (feed folders + state), None if unreachable."""
+    res = rclone(
+        "lsjson", "-R", "--max-depth", "2", "--files-only", remote, check=False
+    )
+    if res.returncode != 0:
+        return None
+    return {f["Path"]: f["Size"] for f in json.loads(res.stdout or "[]")}
+
+
+def load_state(remote: str, tmp: Path) -> tuple[dict, dict[str, int]]:
+    """Read the state, waiting for a remote that is not ready yet (e.g. a cloud drive
+    still mounting after wake-up). Never silently start over: that re-downloads
+    everything and orphans existing files."""
+    cached = cache_path(remote).exists()
     local = tmp / "state.json"
-    if (
-        rclone("copyto", join(remote, STATE_PATH), str(local), check=False).returncode
-        == 0
-    ):
-        return json.loads(local.read_text())
-    return {"feeds": {}}
+    for attempt in range(1, LOAD_ATTEMPTS + 1):
+        files = list_remote(remote)
+        if files is not None:
+            if STATE_PATH in files:
+                res = rclone(
+                    "copyto", join(remote, STATE_PATH), str(local), check=False
+                )
+                if res.returncode == 0:
+                    try:
+                        return json.loads(local.read_text()), files
+                    except ValueError:
+                        pass
+            elif not cached:
+                return {"feeds": {}}, files  # genuine first run
+        log(f"remote not ready (attempt {attempt}/{LOAD_ATTEMPTS}), retrying in 60 s")
+        time.sleep(60)
+    sys.exit(
+        f"ERROR: cannot read {join(remote, STATE_PATH)}. If this remote really is new, "
+        f"delete {cache_path(remote)} and run again."
+    )
 
 
 def save_state(remote: str, tmp: Path, state: dict) -> None:
     local = tmp / "state.json"
     local.write_text(json.dumps(state, indent=1, ensure_ascii=False))
     rclone("copyto", str(local), join(remote, STATE_PATH))
+    cache = cache_path(remote)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(local, cache)
+
+
+EPISODE_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (.*) \[([\w-]{11})\]\.(opus|m4a)$")
+
+
+def reconcile(feed: Feed, fstate: dict, files: dict[str, int]) -> None:
+    """Make the state match the folder: adopt untracked episode files, forget missing ones."""
+    prefix = feed.folder + "/"
+    present = {
+        f[len(prefix) :]: size for f, size in files.items() if f.startswith(prefix)
+    }
+    tracked = {e["file"] for e in fstate["episodes"]}
+    tracked_ids = {e["id"] for e in fstate["episodes"]}
+    for ep in [e for e in fstate["episodes"] if e["file"] not in present]:
+        log(f"  forgetting missing file: {ep['file']}")
+        fstate["episodes"].remove(ep)
+        fstate["skipped"].append(ep["id"])
+    for name, size in present.items():
+        m = EPISODE_FILE.match(name)
+        if not m or name in tracked or m[3] in tracked_ids:
+            continue
+        log(f"  adopting untracked file: {name}")
+        fstate["episodes"].append(
+            {
+                "id": m[3],
+                "file": name,
+                "title": m[2],
+                "published": f"{m[1]}T00:00:00+00:00",
+                "size": size,
+            }
+        )
 
 
 def acquire_lock(remote: str, tmp: Path) -> bool:
@@ -352,10 +422,13 @@ def sync_feed(
     cookies: str | None,
     manual_ids: list[str],
     redownload: set[str] | None = None,
+    files: dict[str, int] | None = None,
 ) -> int:
     fstate = state["feeds"].setdefault(
         feed.id, {"episodes": [], "skipped": [], "failed": {}}
     )
+    if files is not None:
+        reconcile(feed, fstate, files)
     known = {e["id"] for e in fstate["episodes"]} | set(fstate["skipped"])
     candidates: list[tuple[str, bool]] = [(v, True) for v in manual_ids]
     dest = join(remote, feed.folder)
@@ -501,11 +574,12 @@ def main() -> None:
     start = time.time()
     with tempfile.TemporaryDirectory(prefix="yt2pod-") as t:
         tmp = Path(t)
+        load_state(remote, tmp)  # wait until the remote is readable before locking it
         if not acquire_lock(remote, tmp):
             return
         total = 0
         try:
-            state = load_state(remote, tmp)
+            state, files = load_state(remote, tmp)
             try:
                 for feed in feeds.values():
                     log(f"[{feed.id}] {feed.title}")
@@ -517,6 +591,7 @@ def main() -> None:
                         args.cookies,
                         manual if feed.id == args.feed else [],
                         redownload,
+                        files,
                     )
             finally:
                 save_state(remote, tmp, state)
